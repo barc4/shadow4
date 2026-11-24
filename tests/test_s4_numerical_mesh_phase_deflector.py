@@ -596,17 +596,71 @@ class TestTraceBeam:
         assert numpy.allclose(out.get_column(1), footprint.get_column(1))  # X unaffected by the swap
         assert numpy.allclose(out.get_column(3)[alive], footprint.get_column(2)[alive], atol=1e-6)
 
-    def test_zero_thickness_map_is_transparent(self, tmp_path):
+    @pytest.mark.parametrize("fresnel", [False, True])
+    def test_zero_thickness_map_is_transparent(self, tmp_path, fresnel):
         oe = self._element(tmp_path)  # flat, zero thickness everywhere
         coordinates = ElementCoordinates(p=0.0, q=0.0, angle_radial=0.0, angle_radial_out=numpy.pi)
         beam = self._beam(50)
         element = S4NumericalMeshPhaseDeflectorElement(optical_element=oe, coordinates=coordinates, input_beam=beam)
-        out, footprint = element.trace_beam()
+        out, footprint = element.trace_beam(fresnel=fresnel)
 
         assert numpy.all(out.get_column(10) > 0)
         assert numpy.allclose(out.get_column(23), beam.get_column(23))  # intensity unchanged
         assert numpy.allclose(out.get_column(13), 0.0)  # no OPD added (p=q=0, t=0)
         assert numpy.allclose(out.get_column(1), beam.get_column(1))  # positions unchanged (p=q=0)
+
+    def test_fresnel_flat_slab_preserves_bulk_factor_and_lost_policy(self, tmp_path):
+        index = 0.8
+        oe, *_ = _make_phase_deflector(
+            tmp_path, lambda x, y: numpy.full_like(x, 1e-4),
+            refraction_index=index, attenuation_coefficient=800.0,
+        )
+        coordinates = ElementCoordinates(p=0.0, q=0.0, angle_radial=0.0, angle_radial_out=numpy.pi)
+        beam = self._beam(2)
+        beam.set_column(10, numpy.array([1.0, -7.0]))
+        element = S4NumericalMeshPhaseDeflectorElement(oe, coordinates, input_beam=beam)
+        _, bulk = element.trace_beam()
+        _, fresnel = element.trace_beam(fresnel=True)
+        _, skip_lost = element.trace_beam(fresnel=True, apply_to_lost=False)
+
+        interface_power = 4.0 * index / (1.0 + index)**2
+        numpy.testing.assert_allclose(fresnel.get_column(23), bulk.get_column(23) * interface_power**2)
+        numpy.testing.assert_array_equal(fresnel.get_column(10), [1.0, -7.0])
+        numpy.testing.assert_allclose(skip_lost.get_column(23), [fresnel.get_column(23)[0], 1.0])
+
+    def test_fresnel_tilted_exit_matches_snell_normal_and_keeps_kick(self, tmp_path):
+        index = 0.8
+        oe, *_ = _make_phase_deflector(
+            tmp_path, lambda x, y: 1e-3 + 0.3 * x,
+            refraction_index=index,
+        )
+        coordinates = ElementCoordinates(p=0.0, q=0.0, angle_radial=0.0, angle_radial_out=numpy.pi)
+        # X is p and Y is s for the tilted exit. The equal incoming field
+        # magnitudes and relative phase exercise the basis change.
+        beam = self._beam(1)
+        beam.set_column(7, 1.0 / numpy.sqrt(2.0))
+        beam.set_column(18, 1.0 / numpy.sqrt(2.0))
+        beam.set_column(15, numpy.pi / 2.0)
+        element = S4NumericalMeshPhaseDeflectorElement(oe, coordinates, input_beam=beam)
+        _, bulk = element.trace_beam()
+        _, fresnel = element.trace_beam(fresnel=True)
+
+        # Obtain the angles from tangential Snell matching for the known
+        # axial internal direction and the direction set by the phase kick.
+        vx = (index - 1.0) * 0.3
+        cos_out_axial = numpy.sqrt(1.0 - vx**2)
+        norm = numpy.hypot(vx, index - cos_out_axial)
+        cos_in = (cos_out_axial - index) / norm
+        cos_out = (1.0 - index * cos_out_axial) / norm
+        entrance_power = 4.0 * index / (1.0 + index)**2
+        exit_s = 4.0 * index * cos_in * cos_out / (index * cos_in + cos_out)**2
+        exit_p = 4.0 * index * cos_in * cos_out / (cos_in + index * cos_out)**2
+        numpy.testing.assert_allclose(fresnel.get_column(24), 0.5 * entrance_power * exit_s)
+        numpy.testing.assert_allclose(fresnel.get_column(25), 0.5 * entrance_power * exit_p)
+        numpy.testing.assert_array_equal(fresnel.rays[:, 3:6], bulk.rays[:, 3:6])
+        j_s, j_p = fresnel.get_jones_components()
+        numpy.testing.assert_allclose(numpy.abs(numpy.angle(j_s / j_p)), numpy.pi / 2.0)
+        assert fresnel.efields_orthogonal()
 
     def test_collimated_beam_through_p_and_q_keeps_transverse_position(self, tmp_path):
         # Regression test: rays must be advanced from local Z=p to the element

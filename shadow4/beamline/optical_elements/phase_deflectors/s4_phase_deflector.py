@@ -389,7 +389,11 @@ class S4PhaseDeflectorElement(S4BeamlineElement):
         **params
             ``flag_lost_value`` (default -1.0), ``apply_to_lost`` (default
             True), ``reused_stored_optical_constants`` (default None),
-            ``angle_tolerance`` (default 1e-9).
+            ``angle_tolerance`` (default 1e-9), ``fresnel`` (default False).
+            Fresnel transmission uses a flat entrance and an effective exit
+            normal inferred from the kicked direction. Interface factors use
+            the real refractive index, with absorption accounted for by the
+            existing bulk attenuation.
 
         Returns
         -------
@@ -400,6 +404,7 @@ class S4PhaseDeflectorElement(S4BeamlineElement):
         apply_to_lost = params.get("apply_to_lost", True)
         reused_stored_optical_constants = params.get("reused_stored_optical_constants", None)
         angle_tolerance = params.get("angle_tolerance", 1e-9)
+        fresnel = params.get("fresnel", False)
 
         p = self.get_coordinates().p()
         q = self.get_coordinates().q()
@@ -449,6 +454,7 @@ class S4PhaseDeflectorElement(S4BeamlineElement):
             input_beam, delta, beta,
             flag_lost_value=flag_lost_value,
             apply_to_lost=apply_to_lost,
+            fresnel=fresnel,
         )
 
         #
@@ -474,7 +480,8 @@ class S4PhaseDeflectorElement(S4BeamlineElement):
         """
         raise NotImplementedError("To be implemented in the children class")
 
-    def _apply_phase_deflection(self, beam, delta, beta, *, flag_lost_value=-1.0, apply_to_lost=True):
+    def _apply_phase_deflection(self, beam, delta, beta, *, flag_lost_value=-1.0,
+                                apply_to_lost=True, fresnel=False):
         """
         Apply the phase-gradient deflection to a beam already expressed in
         the element's local reference frame.
@@ -493,9 +500,37 @@ class S4PhaseDeflectorElement(S4BeamlineElement):
         soe = self.get_optical_element()
         k = beam.get_column(11) * 100.0
         _advance_rays_to_local_surface(beam)
-        return apply_phase_deflection(
+        thickness = soe.get_thickness_map()
+        if fresnel:
+            rays = beam.rays
+            profile, x_axis, y_axis = _validate_thickness_map(thickness)
+            profile = numpy.where(numpy.isfinite(profile), profile, numpy.nan)
+            sampled = _interp2d_regular(x_axis, y_axis, profile, rays[:, 0], rays[:, 1])
+            decrement = _as_ray_array("delta", delta, rays.shape[0])
+            real_index = 1.0 - decrement
+            selected = (sampled > 0.0) & numpy.isfinite(real_index) & (real_index != 1.0)
+            if not apply_to_lost:
+                selected &= rays[:, 9] > 0.0
+            indices = numpy.flatnonzero(selected)
+            incident = rays[indices, 3:6]
+            index = real_index[indices]
+
+            # The entrance normal is axial. Keep the refracted direction off-beam
+            # so the existing kernel applies its kick to the original direction.
+            entrance_normal = numpy.zeros_like(incident)
+            entrance_normal[:, 2] = numpy.where(incident[:, 2] < 0.0, -1.0, 1.0)
+            tangent = incident[:, :2] / numpy.where(index > 0.0, index, 1.0)[:, None]
+            internal_cos2 = 1.0 - numpy.sum(tangent**2, axis=1)
+            propagating = (index > 0.0) & (internal_cos2 > 0.0)
+            internal_cos = numpy.sqrt(numpy.maximum(internal_cos2, 0.0))
+            internal = numpy.column_stack((tangent, entrance_normal[:, 2] * internal_cos))
+            entrance_s, entrance_p = _fresnel_field_multipliers(
+                1.0, index, numpy.abs(incident[:, 2]), internal_cos, propagating,
+            )
+
+        footprint = apply_phase_deflection(
             beam,
-            soe.get_thickness_map(),
+            thickness,
             k,
             delta,
             beta,
@@ -503,7 +538,97 @@ class S4PhaseDeflectorElement(S4BeamlineElement):
             apply_to_lost=apply_to_lost,
             duplicate=False,
         )
-    
+        if fresnel and indices.size:
+            _apply_fresnel_polarization(
+                footprint.rays, indices, incident, internal, index, entrance_normal,
+                entrance_s, entrance_p, propagating,
+            )
+        return footprint
+
+
+def _fresnel_field_multipliers(n_in, n_out, cos_in, cos_out, propagating):
+    """Return square roots of single-interface power transmission for real indices."""
+    n_in = numpy.broadcast_to(n_in, cos_in.shape)[propagating]
+    n_out = numpy.broadcast_to(n_out, cos_out.shape)[propagating]
+    admittance_in = n_in * cos_in[propagating]
+    admittance_out = n_out * cos_out[propagating]
+    numerator = 2.0 * numpy.sqrt(admittance_in * admittance_out)
+    s = numpy.zeros_like(cos_in)
+    p = numpy.zeros_like(cos_in)
+    s[propagating] = numerator / (admittance_in + admittance_out)
+    p[propagating] = numerator / (n_out * cos_in[propagating] + n_in * cos_out[propagating])
+    return s, p
+
+
+def _interface_sigma(direction, normal):
+    """Return a unit sigma axis, with a transverse fallback at normal incidence."""
+    sigma = numpy.cross(direction, normal)
+    norm = numpy.linalg.norm(sigma, axis=1)
+    axial = norm <= 8.0 * numpy.finfo(float).eps
+    fallback = numpy.eye(3)[numpy.argmin(numpy.abs(direction[axial]), axis=1)]
+    sigma[axial] = numpy.cross(direction[axial], fallback)
+    norm[axial] = numpy.linalg.norm(sigma[axial], axis=1)
+    return sigma / norm[:, None]
+
+
+def _apply_fresnel_polarization(rays, indices, incident, internal, index, entrance_normal,
+                                entrance_s, entrance_p, propagating):
+    """Apply both interface factors to the field after the kernel's bulk factor."""
+    fields_present = numpy.any(rays[indices, 6:9] != 0.0, axis=1)
+    fields_present |= numpy.any(rays[indices, 15:18] != 0.0, axis=1)
+    outgoing = rays[indices, 3:6]
+    # Snell matching makes the wavevector difference normal to the exit.
+    normal = index[:, None] * internal - outgoing
+    norm = numpy.linalg.norm(normal, axis=1)
+    usable = fields_present & propagating & (norm > 0.0)
+    normal[usable] /= norm[usable, None]
+    cos_in = numpy.sum(internal * normal, axis=1)
+    normal[cos_in < 0.0] *= -1.0
+    cos_out = numpy.sum(outgoing * normal, axis=1)
+    usable &= cos_out > 0.0
+
+    blocked = indices[fields_present & ~usable]
+    rays[blocked, 6:9] = 0.0
+    rays[blocked, 15:18] = 0.0
+    if not numpy.any(usable):
+        return
+
+    indices = indices[usable]
+    incident = incident[usable]
+    internal = internal[usable]
+    outgoing = outgoing[usable]
+
+    # The kernel has scaled the original field vectors and added the same
+    # bulk phase to both. Their directions still describe the incident field.
+    phase_reference = rays[indices, 13]
+    relative_phase = rays[indices, 14] - phase_reference
+    field = rays[indices, 6:9] + rays[indices, 15:18] * numpy.exp(1j * relative_phase[:, None])
+    s_entrance = _interface_sigma(incident, entrance_normal[usable])
+    p_in = numpy.cross(s_entrance, incident)
+    p_internal = numpy.cross(s_entrance, internal)
+    j_s = entrance_s[usable] * numpy.sum(field * s_entrance, axis=1)
+    j_p = entrance_p[usable] * numpy.sum(field * p_in, axis=1)
+    field = j_s[:, None] * s_entrance + j_p[:, None] * p_internal
+
+    normal = normal[usable]
+    s_exit = _interface_sigma(internal, normal)
+    p_exit = numpy.cross(s_exit, internal)
+    # Transport the same sigma axis to the kicked ray, including at normal incidence.
+    s_out = s_exit - numpy.sum(s_exit * outgoing, axis=1)[:, None] * outgoing
+    s_out /= numpy.linalg.norm(s_out, axis=1)[:, None]
+    p_out = numpy.cross(s_out, outgoing)
+    t_s, t_p = _fresnel_field_multipliers(
+        index[usable], 1.0, numpy.abs(cos_in[usable]), cos_out[usable],
+        numpy.ones(indices.size, dtype=bool),
+    )
+    j_s = t_s * numpy.sum(field * s_exit, axis=1)
+    j_p = t_p * numpy.sum(field * p_exit, axis=1)
+    rays[indices, 6:9] = numpy.abs(j_s)[:, None] * s_out
+    rays[indices, 15:18] = numpy.abs(j_p)[:, None] * p_out
+    rays[indices, 13] = phase_reference + numpy.angle(j_s)
+    rays[indices, 14] = phase_reference + numpy.angle(j_p)
+
+
 def _advance_rays_to_local_surface(beam: S4Beam) -> None:
     """
     Propagate every ray, in place and using its own direction, from its
